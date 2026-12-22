@@ -116,8 +116,10 @@ async function rest(
     await sleep(waitMs);
     return rest(env, method, path, body, attempt + 1);
   }
+  // Callers log this error, so tokens and Discord ids are redacted from the path.
+  const safePath = path.replace(/^(\/webhooks\/\d+\/)[^/]+/, "$1<token>").replace(/\d{15,}/g, "<id>");
   throw new Error(
-    `Discord ${method} ${path}: HTTP ${resp.status} ${await resp.text().catch(() => "")}`,
+    `Discord ${method} ${safePath}: HTTP ${resp.status} ${await resp.text().catch(() => "")}`,
   );
 }
 

@@ -10,6 +10,7 @@ export interface Env {
   GUILD_ID: string; // var — single-server bot
   SEED_PLAYERS?: string; // secret — declarative roster, reconciled into D1 (see store.ts)
   DINK_SECRET?: string; // secret: wrangler secret put DINK_SECRET — shared key Dink puts in the webhook URL (?key=…); gates POST /dink
+  WOM_API_KEY?: string; // secret, optional: Wise Old Man API key, gives the bot its own rate limit (see wom.ts)
   ANTHROPIC_API_KEY?: string; // secret, phase 3 (/ask)
 }
 

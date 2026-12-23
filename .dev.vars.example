@@ -9,5 +9,8 @@ DISCORD_TOKEN=your-bot-token-here
 # `npm run register`.
 DINK_SECRET=pick-any-random-string
 
+# Wise Old Man API key, optional. In prod it is a Worker secret (PLAYBOOK OP-7).
+# WOM_API_KEY=your-wom-key
+
 # Phase 3 (LLM /ask) — optional until then:
 # ANTHROPIC_API_KEY=sk-ant-...

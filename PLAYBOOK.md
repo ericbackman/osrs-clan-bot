@@ -236,11 +236,28 @@ Expect a `schedule` row (`daily`/`weekly`/`off`) and, if not `off`, a
   RSN isn't in `players` (roster gate) — `/track add` them; or the event type is
   intentionally dropped (not in `CAPTURED_TYPES`, e.g. DEATH/GE/TRADE).
 
+### OP-7: Set / rotate the Wise Old Man API key
+
+- **What it is**: `WOM_API_KEY`, an optional Worker **secret** sent as `x-api-key`.
+  Without it WOM limits by IP address, which a Worker shares with other Cloudflare
+  customers. With it the bot has its own limit (100 requests a minute).
+- **Get one**: Eric asks in the #support channel of WOM's Discord, linked from
+  <https://docs.wiseoldman.net/api#rate-limits--api-keys>.
+- **Set it**:
+  ```bash
+  npx wrangler secret put WOM_API_KEY   # interactive; don't pipe it (BOM, §7)
+  ```
+- **Verify**: after the next nightly run, the health-check count query (§2) shows a
+  fresh `captured_at` with one row per tracked player.
+- **If it fails**: a wrong key makes WOM answer 403 to every call. Set it again, or
+  `npx wrangler secret delete WOM_API_KEY` to go back to no key.
+
 ## 4. Failure modes & recovery
 
 | Symptom | Cause | Fix | Verify |
 |---|---|---|---|
 | One player missing from last night's snapshot batch | Per-player WOM call failed (404/renamed/rate-limited): caught individually, `console.error`, loop continues (`src/index.ts` `runDailySnapshot`, the `try/catch` around `wom.updatePlayer`) | Usually self-heals — WOM tracks renames server-side (`src/wom.ts` header comment). Check `npx wrangler tail osrs-clan-bot` while re-triggering, or wait for tomorrow's run | Re-run the health-check count query the next day; row count matches tracked players |
+| No new snapshots for anyone, night after night | WOM is refusing every call. 429: the shared outgoing IP is over WOM's limit and no `WOM_API_KEY` is set. 403: the key is wrong | OP-7 | A fresh `captured_at` with one row per tracked player |
 | No rare-drops message posted overnight | Either no one's collection-log count rose, or the announce step threw (`drops announce skipped: ...` in logs) | Check `wrangler tail` / CF dashboard logs for that string; if `schedule='off'` or `post_channel_id` unset in `settings`, that's expected: check via the settings query in section 2 | `SELECT * FROM settings` shows `post_channel_id` set and `schedule != 'off'` |
 | No milestone message ever posts, or a player's history never announces | **Expected on a player's FIRST cron after 2026-07-08:** they're seeded silently (all current achievements recorded, nothing announced) so we don't dump years of 99s at once, real milestones announce from the *next* one earned. Also expected if `schedule='off'`/no channel. Per-player fetch errors log `milestones skipped for <name>: ...` | Confirm the player has a row in `announced_milestones` (seeding ran): `SELECT COUNT(*) FROM announced_milestones WHERE rsn='<canonical rsn>'`. If a specific fetch fails, check `wrangler tail` for the skip line, usually a transient WOM 404/429, self-heals next night | A milestone earned *after* the seeding night appears in the channel; `announced_milestones` has a `__seeded__` sentinel row for that player |
 | A player's milestone announces twice | Dedup relies on stable WOM achievement `name` strings keyed by canonical `rsn`; a mid-flight rsn change could re-seed under a new key | Rare: confirm the `rsn` in `players` matches what `announced_milestones` used; do not delete rows to "fix" (that re-announces). Escalate if it recurs | Each `(rsn, milestone)` pair appears once in `announced_milestones` (PRIMARY KEY enforces it) |
@@ -393,3 +410,8 @@ Update this playbook in the SAME change as any operation change.
   deploy (OP-2) to drop the var, then `wrangler secret put SEED_PLAYERS`, because a var and
   a secret cannot share a name. Unset in between is safe: seeding returns early and D1 keeps
   the roster.
+- 2026-12-22 — **nightly stats outage and repeated drop posts**. No snapshot was stored
+  after 2026-10-25 because WOM answered 429 to every call. The rare-drops and boss-KC
+  announcements compared a player's last two snapshots whatever their age, so an old
+  drop could be posted again each night. Both now need a snapshot from the current run.
+  Added optional `WOM_API_KEY` (OP-7).

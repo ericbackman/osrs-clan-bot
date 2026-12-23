@@ -37,8 +37,12 @@ export interface WomPlayer {
 
 export class WomError extends Error {}
 
-function headers(): HeadersInit {
-  return { "User-Agent": USER_AGENT, "Content-Type": "application/json" };
+// Without a key WOM limits by IP address, and a Worker's outgoing IP is shared with
+// other Cloudflare customers, so the bot can be refused for traffic that isn't ours.
+function headers(apiKey?: string): HeadersInit {
+  const base = { "User-Agent": USER_AGENT, "Content-Type": "application/json" };
+  const key = apiKey?.trim();
+  return key ? { ...base, "x-api-key": key } : base;
 }
 
 /**
@@ -46,20 +50,20 @@ function headers(): HeadersInit {
  * return the updated details. Raises WomError on any non-2xx so the caller can
  * skip one bad name without aborting a whole cron run.
  */
-export async function updatePlayer(username: string): Promise<WomPlayer> {
+export async function updatePlayer(username: string, apiKey?: string): Promise<WomPlayer> {
   const resp = await fetch(
     `${WOM_API}/players/${encodeURIComponent(username)}`,
-    { method: "POST", headers: headers() },
+    { method: "POST", headers: headers(apiKey) },
   );
   if (!resp.ok) throw new WomError(`update ${username}: HTTP ${resp.status}`);
   return parsePlayer(await resp.json());
 }
 
 /** Read current details without forcing an update. 404 -> WomError. */
-export async function getPlayer(username: string): Promise<WomPlayer> {
+export async function getPlayer(username: string, apiKey?: string): Promise<WomPlayer> {
   const resp = await fetch(
     `${WOM_API}/players/${encodeURIComponent(username)}`,
-    { headers: headers() },
+    { headers: headers(apiKey) },
   );
   if (!resp.ok) throw new WomError(`get ${username}: HTTP ${resp.status}`);
   return parsePlayer(await resp.json());
@@ -123,10 +127,10 @@ export function parsePlayer(d: any): WomPlayer {
  * the snapshot. Raises WomError on non-2xx so one bad name skips without aborting
  * the run. Docs: GET /players/:username/achievements.
  */
-export async function getAchievements(username: string): Promise<Milestone[]> {
+export async function getAchievements(username: string, apiKey?: string): Promise<Milestone[]> {
   const resp = await fetch(
     `${WOM_API}/players/${encodeURIComponent(username)}/achievements`,
-    { headers: headers() },
+    { headers: headers(apiKey) },
   );
   if (!resp.ok) throw new WomError(`achievements ${username}: HTTP ${resp.status}`);
   return parseAchievements(await resp.json());

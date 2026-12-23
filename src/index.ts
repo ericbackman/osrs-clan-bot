@@ -247,7 +247,7 @@ async function handleTrack(
           }
           // An admin add vouches for a row first made by /iam (gates /dink setup).
           await store.vouch(rsn, by, member ?? null);
-          const p = await wom.updatePlayer(rsn);
+          const p = await wom.updatePlayer(rsn, env.WOM_API_KEY);
           await store.insertSnapshot(canonicalRsn(rsn), addedAt, p);
           text =
             `${added ? "Now tracking" : "Updated"} **${p.displayName}** — ` +
@@ -627,9 +627,10 @@ async function collectPlayerMilestones(
   at: string,
   mode: MilestoneMode,
   bossKcInterval: number,
+  womApiKey?: string,
 ): Promise<string[]> {
   const seen = await store.getSeenMilestones(p.rsn);
-  const achievements = await wom.getAchievements(p.display_name);
+  const achievements = await wom.getAchievements(p.display_name, womApiKey);
   const tag = p.discord_user_id ? `<@${p.discord_user_id}>` : `**${p.display_name}**`;
 
   if (!seen.has(SEEDED)) {
@@ -649,7 +650,7 @@ async function collectPlayerMilestones(
 
   // Boss-KC milestones (our own, every `bossKcInterval` kills) — chatty mode only.
   if (mode === "all" && bossKcInterval > 0) {
-    const kc = await store.bossKcLastTwo(p.rsn);
+    const kc = await store.bossKcLastTwo(p.rsn, at);
     if (kc) {
       for (const [boss, curr] of kc.curr) {
         const prev = kc.prev.get(boss);
@@ -682,7 +683,7 @@ async function runDailySnapshot(env: Env): Promise<void> {
   const milestoneLines: string[] = [];
   for (const p of players) {
     try {
-      const wp = await wom.updatePlayer(p.display_name);
+      const wp = await wom.updatePlayer(p.display_name, env.WOM_API_KEY);
       await store.insertSnapshot(p.rsn, capturedAt, wp);
     } catch (e) {
       console.error(`snapshot failed for ${p.display_name}: ${(e as Error).message}`);
@@ -691,7 +692,14 @@ async function runDailySnapshot(env: Env): Promise<void> {
     // so a later "turn posting on" never floods the channel with old milestones.
     try {
       milestoneLines.push(
-        ...(await collectPlayerMilestones(store, p, capturedAt, milestoneMode, bossKcInterval)),
+        ...(await collectPlayerMilestones(
+          store,
+          p,
+          capturedAt,
+          milestoneMode,
+          bossKcInterval,
+          env.WOM_API_KEY,
+        )),
       );
     } catch (e) {
       console.error(`milestones skipped for ${p.display_name}: ${(e as Error).message}`);
@@ -722,7 +730,7 @@ async function runDailySnapshot(env: Env): Promise<void> {
 
   // Rare-drop announcement — any day someone's collection log rose overnight.
   try {
-    const drops = await store.newDropsSincePrevious();
+    const drops = await store.newDropsSincePrevious(capturedAt);
     if (drops.length) {
       const lines = drops
         .slice(0, 15)

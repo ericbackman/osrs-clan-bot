@@ -79,7 +79,7 @@ schema.sql       D1 tables
   deadline, so the bot always answers from D1 (instant) and only talks to WOM on
   the nightly cron and on `/track add`.
 - **Optional second source = Dink.** Clanmates' RuneLite Dink plugin POSTs
-  real-time events to `POST /dink` (gated by a shared `DINK_SECRET`, and
+  real-time events to `POST /dink` (gated by a key per member, and
   roster-gated so only tracked players count); the bot normalizes them
   (`src/dink.ts`), stores them in `dink_events`, and serves `/loot` + `/pb` from
   D1. It **captures silently** — no channel posts — so it never double-posts

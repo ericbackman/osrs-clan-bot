@@ -90,6 +90,28 @@ export function parseSeedRoster(raw: string | null | undefined): SeedEntry[] {
   return out;
 }
 
+/** How far before a window's start its baseline may be. Captures are nightly. */
+const BASELINE_SLACK_MS = 36 * 3_600_000;
+
+/**
+ * SQL for each player's baseline in a window: their last row at or before the
+ * cutoff, or, when captures were missed around it, their first row after it. A
+ * gain is then always earned inside the window. Reaching back to whatever row
+ * came last would show weeks of missed nights as one day's gain. Binds ?1 cutoff
+ * and ?2 floor (see baselineBinds); further parameters start at ?3.
+ */
+function baselineSql(columns: string, from: string, where: string, per = "s.rsn"): string {
+  return (
+    `SELECT * FROM (SELECT ${columns}, ROW_NUMBER() OVER (PARTITION BY ${per} ORDER BY ` +
+    "s.captured_at > ?1, CASE WHEN s.captured_at <= ?1 THEN s.captured_at END DESC, s.captured_at) AS rn " +
+    `FROM ${from} WHERE s.captured_at >= ?2 AND ${where}) WHERE rn = 1`
+  );
+}
+
+function baselineBinds(cutoffIso: string): [string, string] {
+  return [cutoffIso, new Date(Date.parse(cutoffIso) - BASELINE_SLACK_MS).toISOString()];
+}
+
 export class Store {
   constructor(private db: D1Database) {}
 
@@ -274,41 +296,40 @@ export class Store {
       .first<SnapshotRow>();
   }
 
+  /**
+   * Store one capture. The snapshot and its rows go in one batch, which D1 runs as
+   * a transaction, so a failure leaves nothing behind. Storing the same capture
+   * again rewrites the same rows.
+   */
   async insertSnapshot(
     rsn: string,
     capturedAt: string,
     p: WomPlayer,
   ): Promise<void> {
-    const res = await this.db
-      .prepare(
-        "INSERT OR IGNORE INTO snapshots(rsn, captured_at, overall_xp, overall_level, ehp, collog) " +
-          "VALUES(?, ?, ?, ?, ?, ?)",
-      )
-      .bind(rsn, capturedAt, p.overallXp, p.overallLevel, p.ehp, p.collog)
-      .run();
-    if ((res.meta.changes ?? 0) === 0) return; // duplicate capture; children already stored
-
-    const snapshotId = res.meta.last_row_id as number;
-    const skillStmt = this.db.prepare(
-      "INSERT OR REPLACE INTO skill_xp(snapshot_id, skill, level, xp) VALUES(?, ?, ?, ?)",
-    );
-    const bossStmt = this.db.prepare(
-      "INSERT OR REPLACE INTO boss_kc(snapshot_id, boss, kills) VALUES(?, ?, ?)",
-    );
-    const actStmt = this.db.prepare(
-      "INSERT OR REPLACE INTO activity_score(snapshot_id, activity, score) VALUES(?, ?, ?)",
-    );
-    const stmts = [
-      ...p.skills.map((s) => skillStmt.bind(snapshotId, s.skill, s.level, s.xp)),
-      ...p.bosses.map((b) => bossStmt.bind(snapshotId, b.boss, b.kills)),
-      ...p.activities.map((a) => actStmt.bind(snapshotId, a.activity, a.score)),
-    ];
-    if (stmts.length) await this.db.batch(stmts);
+    const child = (table: string, cols: string, values: unknown[]) =>
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO ${table}(snapshot_id, ${cols}) ` +
+            `SELECT snapshot_id, ${values.map(() => "?").join(", ")} ` +
+            "FROM snapshots WHERE rsn = ? AND captured_at = ?",
+        )
+        .bind(...values, rsn, capturedAt);
+    await this.db.batch([
+      this.db
+        .prepare(
+          "INSERT OR IGNORE INTO snapshots(rsn, captured_at, overall_xp, overall_level, ehp, collog) " +
+            "VALUES(?, ?, ?, ?, ?, ?)",
+        )
+        .bind(rsn, capturedAt, p.overallXp, p.overallLevel, p.ehp, p.collog),
+      ...p.skills.map((s) => child("skill_xp", "skill, level, xp", [s.skill, s.level, s.xp])),
+      ...p.bosses.map((b) => child("boss_kc", "boss, kills", [b.boss, b.kills])),
+      ...p.activities.map((a) => child("activity_score", "activity, score", [a.activity, a.score])),
+    ]);
   }
 
   /**
    * Per-player per-skill gains from `cutoffIso` to now. "End" is each player's
-   * latest snapshot; "start" is their latest snapshot at/before the cutoff. We
+   * latest snapshot; "start" is their baseline (see baselineSql). We
    * pull every needed skill row in one query and diff in memory (a handful of
    * queries total, not one-per-player). Players without a baseline are skipped.
    */
@@ -325,12 +346,9 @@ export class Store {
     ).results;
     const startRows = (
       await this.db
-        .prepare(
-          "SELECT rsn, snapshot_id AS sid, MAX(captured_at) AS captured_at " +
-            "FROM snapshots WHERE captured_at <= ? GROUP BY rsn",
-        )
-        .bind(cutoffIso)
-        .all<{ rsn: string; sid: number; captured_at: string }>()
+        .prepare(baselineSql("s.rsn AS rsn, s.snapshot_id AS sid", "snapshots s", "1"))
+        .bind(...baselineBinds(cutoffIso))
+        .all<{ rsn: string; sid: number }>()
     ).results;
 
     const endBy = new Map<string, number>(
@@ -414,11 +432,8 @@ export class Store {
     ).results;
     const start = (
       await this.db
-        .prepare(
-          "SELECT rsn, collog, MAX(captured_at) AS captured_at FROM snapshots " +
-            "WHERE collog IS NOT NULL AND captured_at <= ? GROUP BY rsn",
-        )
-        .bind(cutoffIso)
+        .prepare(baselineSql("s.rsn AS rsn, s.collog AS collog", "snapshots s", "s.collog IS NOT NULL"))
+        .bind(...baselineBinds(cutoffIso))
         .all<{ rsn: string; collog: number }>()
     ).results;
 
@@ -514,8 +529,8 @@ export class Store {
 
   /**
    * Per-player gains for one metric in a keyed child table (boss_kc/activity_score)
-   * since `cutoffIso`. "End" = latest value per player; "start" = latest at/before
-   * the cutoff. Same MAX(captured_at) idiom as gainsSince. `table`/columns are
+   * since `cutoffIso`. "End" = latest value per player; "start" = the baseline
+   * (see baselineSql). `table`/columns are
    * internal constants (never user input); only `key` is bound.
    */
   private async keyedGainsSince(
@@ -538,11 +553,13 @@ export class Store {
     const start = (
       await this.db
         .prepare(
-          `SELECT s.rsn AS rsn, t.${valCol} AS val, MAX(s.captured_at) AS captured_at ` +
-            `FROM snapshots s JOIN ${table} t ON t.snapshot_id = s.snapshot_id ` +
-            `WHERE t.${keyCol} = ? AND s.captured_at <= ? AND t.${valCol} IS NOT NULL GROUP BY s.rsn`,
+          baselineSql(
+            `s.rsn AS rsn, t.${valCol} AS val`,
+            `snapshots s JOIN ${table} t ON t.snapshot_id = s.snapshot_id`,
+            `t.${keyCol} = ?3 AND t.${valCol} IS NOT NULL`,
+          ),
         )
-        .bind(key, cutoffIso)
+        .bind(...baselineBinds(cutoffIso), key)
         .all<{ rsn: string; val: number }>()
     ).results;
     return this.diffGains(end, start);
@@ -576,11 +593,14 @@ export class Store {
     const start = (
       await this.db
         .prepare(
-          "SELECT s.rsn AS rsn, t.boss AS boss, t.kills AS kills, MAX(s.captured_at) AS captured_at " +
-            "FROM snapshots s JOIN boss_kc t ON t.snapshot_id = s.snapshot_id " +
-            "WHERE s.captured_at <= ? AND t.kills IS NOT NULL GROUP BY s.rsn, t.boss",
+          baselineSql(
+            "s.rsn AS rsn, t.boss AS boss, t.kills AS kills",
+            "snapshots s JOIN boss_kc t ON t.snapshot_id = s.snapshot_id",
+            "t.kills IS NOT NULL",
+            "s.rsn, t.boss",
+          ),
         )
-        .bind(cutoffIso)
+        .bind(...baselineBinds(cutoffIso))
         .all<{ rsn: string; boss: string; kills: number }>()
     ).results;
 

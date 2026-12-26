@@ -332,6 +332,24 @@ export function formatDuration(sec: number): string {
  * Pure so the URL shape is tested; the key is URI-encoded because it rides in a
  * query string and Dink sends the URL verbatim.
  */
+/**
+ * The last day the one key everyone shared is still accepted, so clanmates have
+ * time to run `/dink setup` again. Delete this and its use once it has passed.
+ */
+export const SHARED_KEY_UNTIL = "2027-01-31";
+
+/**
+ * A member's own key: `<discord id>.<HMAC of that id>`. Nothing is stored. It only
+ * works for players linked to that Discord account, so it cannot post for anyone
+ * else, and unlinking or removing the player ends it.
+ */
+export async function dinkKeyFor(secret: string, discordId: string): Promise<string> {
+  const enc = new TextEncoder();
+  const k = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", k, enc.encode(`dink:${discordId}`)));
+  return `${discordId}.${[...mac].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
 export function dinkSetupMessage(origin: string, key: string, displayName: string): string {
   const webhook = `${origin}/dink?key=${encodeURIComponent(key)}`;
   return (

@@ -35,6 +35,8 @@ export interface WomPlayer {
   activities: WomActivity[]; // ranked activities only (score >= 0), incl. clue tiers
 }
 
+const TIMEOUT_MS = 20_000;
+
 export class WomError extends Error {}
 
 // Without a key WOM limits by IP address, and a Worker's outgoing IP is shared with
@@ -53,7 +55,7 @@ function headers(apiKey?: string): HeadersInit {
 export async function updatePlayer(username: string, apiKey?: string): Promise<WomPlayer> {
   const resp = await fetch(
     `${WOM_API}/players/${encodeURIComponent(username)}`,
-    { method: "POST", headers: headers(apiKey) },
+    { method: "POST", headers: headers(apiKey), signal: AbortSignal.timeout(TIMEOUT_MS) },
   );
   if (!resp.ok) throw new WomError(`update ${username}: HTTP ${resp.status}`);
   return parsePlayer(await resp.json());
@@ -63,7 +65,7 @@ export async function updatePlayer(username: string, apiKey?: string): Promise<W
 export async function getPlayer(username: string, apiKey?: string): Promise<WomPlayer> {
   const resp = await fetch(
     `${WOM_API}/players/${encodeURIComponent(username)}`,
-    { headers: headers(apiKey) },
+    { headers: headers(apiKey), signal: AbortSignal.timeout(TIMEOUT_MS) },
   );
   if (!resp.ok) throw new WomError(`get ${username}: HTTP ${resp.status}`);
   return parsePlayer(await resp.json());
@@ -130,7 +132,7 @@ export function parsePlayer(d: any): WomPlayer {
 export async function getAchievements(username: string, apiKey?: string): Promise<Milestone[]> {
   const resp = await fetch(
     `${WOM_API}/players/${encodeURIComponent(username)}/achievements`,
-    { headers: headers(apiKey) },
+    { headers: headers(apiKey), signal: AbortSignal.timeout(TIMEOUT_MS) },
   );
   if (!resp.ok) throw new WomError(`achievements ${username}: HTTP ${resp.status}`);
   return parseAchievements(await resp.json());

@@ -203,8 +203,11 @@ Expect a `schedule` row (`daily`/`weekly`/`off`) and, if not `off`, a
 
 ### OP-6: Set / rotate the Dink secret + verify the `/dink` endpoint
 
-- **What it is**: `DINK_SECRET` is a Worker **secret** — the shared key clanmates
-  put in their Dink webhook URL (`…/dink?key=<secret>`). It gates `POST /dink`:
+- **What it is**: `DINK_SECRET` is a Worker **secret** that every member's own key
+  is derived from (`…/dink?key=<discord id>.<code>`, see `dinkKeyFor`). A key only
+  posts for players linked to that Discord account. Until 2027-01-31 the secret
+  itself is also accepted, because everyone set up before 2026-12-26 pasted it: the
+  log line `still uses the shared key` names who has to run `/dink setup` again. It gates `POST /dink`:
   no/blank secret → the endpoint 503s (fails closed); wrong key → 401. It is NOT
   in `wrangler.jsonc` (that's public) and NOT in this repo.
 - **Trigger**: first enable of the Dink feature; whenever the key is rotated
@@ -226,7 +229,7 @@ Expect a `schedule` row (`daily`/`weekly`/`off`) and, if not `off`, a
   npx wrangler d1 execute osrs_clan --remote --command "SELECT type, COUNT(*) n FROM dink_events GROUP BY type ORDER BY n DESC"
   ```
 - **Share the key** by pointing clanmates at `/dink setup`: it replies
-  ephemerally with the full webhook URL, key filled in, to members linked to a
+  ephemerally with the member's own webhook URL, key filled in, to members linked to a
   player an admin added (`/track add` or the seed); admins always pass. A member
   can still `/iam` onto an unlinked admin-added RSN, so the real boundary is
   "server members", accepted for a friends-only server. After a rotation, everyone re-runs it and

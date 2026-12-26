@@ -27,7 +27,7 @@ import {
   DEFAULT_BOSS_KC_INTERVAL,
   type MilestoneMode,
 } from "./milestones";
-import { parseDinkEvent, dropScore, formatGp, formatDuration, dinkSetupMessage } from "./dink";
+import { parseDinkEvent, dropScore, formatGp, formatDuration, dinkSetupMessage, dinkKeyFor, SHARED_KEY_UNTIL } from "./dink";
 
 const DAY_MS = 86_400_000;
 
@@ -530,12 +530,12 @@ async function handlePb(store: Store, interaction: any): Promise<Response> {
 }
 
 /**
- * /dink setup — hand the caller their webhook line with DINK_SECRET filled in,
+ * /dink setup — hand the caller their webhook line with their own key filled in,
  * ephemerally. Gated on the caller being linked to a player someone else added
  * (an admin's `/track add`, or the seed roster), because `/iam` creates a row for
  * any name typed. Real boundary: a server member can still `/iam` onto an
- * unlinked admin-added RSN and pass. The key only lets its holder post events
- * under roster names, so for a friends-only server that is accepted. The origin
+ * unlinked admin-added RSN and pass. The key only posts events for players linked
+ * to the caller, so for a friends-only server that is accepted. The origin
  * comes from the request, so the link always matches the Worker that served it.
  */
 async function handleDinkSetup(
@@ -559,7 +559,7 @@ async function handleDinkSetup(
         "then run `/dink setup` again.",
     );
   }
-  return reply(dinkSetupMessage(origin, env.DINK_SECRET, player.display_name));
+  return reply(dinkSetupMessage(origin, await dinkKeyFor(env.DINK_SECRET, uid), player.display_name));
 }
 
 async function handleConfig(store: Store, interaction: any): Promise<Response> {
@@ -666,7 +666,7 @@ async function collectPlayerMilestones(
   return lines;
 }
 
-async function runDailySnapshot(env: Env): Promise<void> {
+export async function runDailySnapshot(env: Env): Promise<void> {
   const store = new Store(env.DB);
   // Self-heal the roster before snapshotting: re-add any seeded player missing
   // from D1 so tonight's capture covers the whole clan. Unconditional here (the
@@ -681,10 +681,12 @@ async function runDailySnapshot(env: Env): Promise<void> {
   const bossKcInterval = parseBossKcInterval(await store.getSetting("boss_kc_interval"));
 
   const milestoneLines: string[] = [];
+  let captured = 0;
   for (const p of players) {
     try {
       const wp = await wom.updatePlayer(p.display_name, env.WOM_API_KEY);
       await store.insertSnapshot(p.rsn, capturedAt, wp);
+      captured++;
     } catch (e) {
       console.error(`snapshot failed for ${p.display_name}: ${(e as Error).message}`);
     }
@@ -707,6 +709,21 @@ async function runDailySnapshot(env: Env): Promise<void> {
     await new Promise((r) => setTimeout(r, 300)); // be polite to WOM
   }
 
+  await announceNightly(env, store, capturedAt, milestoneLines);
+
+  console.log(`snapshots: ${captured} of ${players.length} players captured`);
+  // One bad name is normal. None at all is an outage, and the run must not pass.
+  if (players.length && captured === 0) {
+    throw new Error(`nightly snapshot captured none of ${players.length} players`);
+  }
+}
+
+async function announceNightly(
+  env: Env,
+  store: Store,
+  capturedAt: string,
+  milestoneLines: string[],
+): Promise<void> {
   const schedule = await store.getSetting("schedule");
   const channel = await store.getSetting("post_channel_id");
   if (!channel || schedule === "off") return;
@@ -836,11 +853,10 @@ async function secretMatches(given: string, secret: string): Promise<boolean> {
  * existing raw Dink→Discord feed. WOM stays the universal baseline; this just
  * layers item-level, real-time data on top for whoever opts in.
  *
- * Two guards: (1) DINK_SECRET (via `?key=` or `x-dink-key`) — the URL is shared
- * with clanmates but not public; (2) roster-gating — events from untracked RSNs
- * are ignored. The roster gate limits writes to roster names; it does NOT prove
- * the sender is that player, so a key holder can post events for any clanmate.
- * Binding the first-seen account_hash per RSN would close that; not done yet.
+ * Two guards: (1) the caller's own key (via `?key=` or `x-dink-key`, see
+ * dinkKeyFor), which names a Discord account; (2) the event's player must be on
+ * the roster and linked to that account, so nobody can post for a clanmate. The
+ * old shared key names nobody and stops working after SHARED_KEY_UNTIL.
  * Returns 2xx for accepted OR ignored so Dink doesn't retry-storm; 401 only on a
  * bad key; 413 over the body cap; 500 only on a real store error (idempotent,
  * so a Dink retry is safe).
@@ -851,7 +867,11 @@ async function handleDink(req: Request, env: Env, url: URL): Promise<Response> {
     return new Response("dink receiver not configured", { status: 503 });
   }
   const key = url.searchParams.get("key") ?? req.headers.get("x-dink-key") ?? "";
-  if (!(await secretMatches(key, env.DINK_SECRET))) {
+  const owner = key.split(".")[0];
+  const personal = await secretMatches(key, await dinkKeyFor(env.DINK_SECRET, owner));
+  const shared =
+    new Date().toISOString().slice(0, 10) <= SHARED_KEY_UNTIL && (await secretMatches(key, env.DINK_SECRET));
+  if (!personal && !shared) {
     return new Response("bad dink key", { status: 401 });
   }
 
@@ -878,6 +898,11 @@ async function handleDink(req: Request, env: Env, url: URL): Promise<Response> {
       console.log(`dink: ignoring ${ev.type} from untracked '${ev.playerName}'`);
       return new Response("untracked player", { status: 202 });
     }
+    if (personal && player.discord_user_id !== owner) {
+      console.warn(`dink: '${player.display_name}' is not linked to the key's owner; ignored`);
+      return new Response("not your player", { status: 202 });
+    }
+    if (!personal) console.log(`dink: '${player.display_name}' still uses the shared key`);
     const isNew = await store.recordDinkEvent(player.rsn, ev, new Date().toISOString());
     return new Response(isNew ? "ok" : "duplicate", { status: 200 });
   } catch (e) {
@@ -974,7 +999,7 @@ export default {
     }
   },
 
-  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(runDailySnapshot(env));
+  async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+    await runDailySnapshot(env); // awaited so a failure marks the cron run failed
   },
 };
